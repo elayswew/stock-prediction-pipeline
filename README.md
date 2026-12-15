@@ -1,4 +1,4 @@
-# 📈 Stock High/Low Prediction Pipeline
+# 📈 Stock Price Data Pipeline (PySpark + Airflow)
 
 An end-to-end machine learning pipeline that predicts a stock's **next-week high and low**
 from historical price data — covering data ingestion, feature engineering, model selection,
@@ -6,45 +6,112 @@ and evaluation.
 
 ## Overview
 
-This project fetches historical stock data, engineers technical features, compares multiple
-ML models using time-series cross-validation, and predicts the high/low range for the next
-5 trading days.
+A daily batch pipeline that pulls five years of OHLCV prices for a list of symbols,
+checks the data before using it, computes technical features with **PySpark**, and predicts
+each stock's high/low range for the next 5 trading days. It runs every weekday on a
+schedule (**GitHub Actions**, with an equivalent **Airflow** DAG) and is covered by **pytest**.
 
-> **Note on scope:** This project demonstrates an end-to-end ML engineering workflow.
+> **Note on scope:** This project demonstrates an end-to-end data/ML engineering workflow.
 > It is **not** intended as a trading tool — short-term stock prices are close to a random
 > walk and not reliably predictable. The value is in the methodology: data pipelines,
-> feature engineering, leakage-free validation, and honest evaluation.
+> data-quality checks, leakage-free validation, and honest evaluation.
+
+## Architecture
+
+```
+ yfinance API
+     │  ingest (retry with exponential backoff, one symbol at a time)
+     ▼
+ data/raw/Symbol=XXX/          raw Parquet, overwritten per symbol (idempotent reruns)
+     │  quality checks (Spark)
+     ├──────────────► data/quarantine/<date>/   rows that broke a rule, with the reason
+     ├──────────────► data/reports/quality_<date>.json
+     ▼
+ data/validated/               deduplicated, rule-passing rows
+     │  feature engineering (Spark window functions, partitioned by symbol)
+     ▼
+ data/curated/features/        Parquet partitioned by Symbol
+     │  model selection (scikit-learn, time-series CV)
+     ▼
+ data/reports/predictions_<date>.csv
+```
 
 ## Tech Stack
 
-`Python` · `scikit-learn` · `pandas` · `yfinance` · `SQLite` · `matplotlib`
+`Python` · `PySpark` · `Parquet` · `Airflow` · `GitHub Actions` · `pytest` · `scikit-learn` · `pandas` · `yfinance`
 
 ## How to Run
 
-```bash
-pip install -r requirements.txt
-python model.py
-```
+Requires Python 3.10+ and Java 17+ (for Spark).
 
-Output: each model's cross-validated error, the selected best model, the predicted
-next-week high/low, and a chart saved to `prediction_plot.png`.
+```bash
+pip install -r requirements-dev.txt
+
+python -m stock_pipeline.run all                         # every stage, default symbols
+python -m stock_pipeline.run all --symbols AAPL MSFT V   # pick symbols
+python -m stock_pipeline.run quality                     # or run one stage at a time
+pytest -v
+```
 
 ## Project Structure
 
-| File | Purpose |
+| Path | Purpose |
 |------|---------|
-| `data_loader.py` | Fetch stock data via the yfinance API; store/load in SQLite |
-| `features.py` | Technical feature engineering + prediction target construction |
-| `model.py` | Model comparison, selection, prediction, and visualization |
+| `stock_pipeline/ingest.py` | Fetch prices from yfinance with retries; write raw Parquet per symbol |
+| `stock_pipeline/quality.py` | Spark data-quality checks, quarantine, JSON report |
+| `stock_pipeline/transform.py` | Spark window-function features and prediction targets |
+| `stock_pipeline/run.py` | CLI that runs one stage or all of them |
+| `dags/stock_pipeline_dag.py` | Airflow DAG: one task per stage, 3 retries with exponential backoff |
+| `.github/workflows/daily_pipeline.yml` | Runs the pipeline every weekday at 22:30 UTC |
+| `.github/workflows/ci.yml` | Runs the test suite on every push and pull request |
+| `model.py` | Model comparison and selection (used by the `train` stage) |
+| `features.py`, `data_loader.py` | Original pandas + SQLite version, kept as the reference the Spark features are tested against |
+| `tests/` | pytest suite (see below) |
 
-## Pipeline Steps
+## Data-Quality Checks
 
-1. **Data ingestion** — Fetch ~5 years of daily OHLCV data and cache it in SQLite
-2. **Feature engineering** — Build 9 technical features (moving averages, volatility,
-   daily return, range position, volume change, momentum, RSI)
-3. **Target construction** — Define the next-5-day high and low as regression targets
-4. **Model selection** — Compare 4 models via time-series cross-validation, pick lowest MAE
-5. **Prediction & visualization** — Forecast the next-week range and plot it
+Run in Spark before any feature is computed. Each run writes a JSON report.
+
+| Check | What happens |
+|-------|--------------|
+| Duplicate `(Symbol, Date)` rows | Extra copies are dropped and counted |
+| Missing values in any OHLCV column | Row moved to quarantine |
+| Price ≤ 0 | Row moved to quarantine |
+| `High` below Open/Close/Low, or `Low` above Open/Close | Row moved to quarantine |
+| Negative volume | Row moved to quarantine |
+| Bad rows > 1% of the batch | **Run fails** so bad data never reaches the features |
+| Newest date older than 5 days | Symbol listed as stale (warning only, since markets close on weekends and holidays) |
+
+Quarantined rows keep a `failed_rules` column so it's clear why each one was rejected.
+
+## Scheduling and Failure Handling
+
+- **GitHub Actions** runs `python -m stock_pipeline.run all` every weekday after the US close
+  and posts the quality report and predictions to the job summary. Outputs are kept as
+  build artifacts for 30 days.
+- **Airflow DAG** (`dags/stock_pipeline_dag.py`) runs the same four stages as separate tasks
+  (`ingest → quality_checks → spark_features → train_and_predict`), each with 3 retries and
+  exponential backoff, so a failure is retried from the stage that failed.
+- **Retries at the API call.** yfinance calls retry up to 3 times with exponential backoff.
+  yfinance returns an empty frame instead of raising on some failures, so an empty result
+  counts as a failure too.
+- **Symbol isolation.** One symbol failing doesn't stop the others; the run finishes with
+  the rest and then exits non-zero so the failure is visible.
+
+## Tests
+
+`pytest` covers:
+
+- **Spark vs. pandas parity:** the Spark features match the original pandas implementation
+  to 1e-9 on synthetic data, including warm-up rows and forward-looking targets.
+- **No leakage between symbols:** features for one stock are identical whether computed
+  alone or alongside others.
+- **Each quality rule:** a bad row of each kind is quarantined with the right reason;
+  duplicates are removed; the run fails above the bad-row threshold; empty input fails.
+- **Retries and idempotency:** backoff timing, giving up after the last attempt, one bad
+  symbol not blocking the rest, reruns not duplicating rows.
+- **End to end:** every stage on synthetic data with the API stubbed out.
+- **Airflow DAG** parses with the expected task order and retries (runs when Airflow is installed).
 
 ## Key Design Decisions
 
@@ -59,11 +126,16 @@ next-week high/low, and a chart saved to `prediction_plot.png`.
   want to forecast.
 
 - **Idempotent, per-symbol storage.** Re-running shouldn't create duplicate rows, but the
-  database should still hold multiple stocks. I use a delete-then-insert pattern: before
-  inserting a symbol, I delete only that symbol's existing rows.
+  store should still hold multiple stocks. Each symbol has its own raw Parquet partition,
+  and a rerun overwrites only that partition. (The original SQLite version did the same
+  with a parameterized delete-then-insert per symbol.)
 
-- **Parameterized SQL queries** to prevent SQL injection — the database treats inputs
-  strictly as data, never as executable SQL.
+- **Quarantine instead of silently dropping.** Bad rows are kept with the rule they broke,
+  so a data problem can be traced to its source rather than disappearing.
+
+- **Window functions partitioned by symbol.** Rolling statistics are computed per symbol
+  in one pass over all stocks, and a rolling value stays null until its window is full,
+  matching pandas' `rolling(n)` behavior.
 
 - **Empirical model selection over assumptions.** Rather than assuming a complex model wins,
   I let cross-validation decide.
@@ -101,4 +173,4 @@ better.
 
 ---
 
-*Originally built in 2023; reconstructed and refined as a portfolio project.*
+*Originally built in 2023 with pandas and SQLite; rebuilt in 2026 with PySpark, data-quality checks, scheduling and tests.*
