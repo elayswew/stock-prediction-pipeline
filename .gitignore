@@ -3,4 +3,8 @@ __pycache__/
 stock_data.db
 prediction_plot.png
 weekly_predictions.log
-.DS_Store
+.DS_Storedata/
+spark-warehouse/
+metastore_db/
+derby.log
+.pytest_cache/

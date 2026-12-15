@@ -1,4 +1,7 @@
-yfinance
-pandas
+yfinance>=0.2.40
+pandas>=2.2,<3  # PySpark 4 does not fully support pandas 3 yet
+pyarrow>=15
+pyspark>=4.0,<5
 scikit-learn
 matplotlib
+tabulate
