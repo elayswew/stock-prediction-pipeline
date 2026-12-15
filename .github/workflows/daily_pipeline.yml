@@ -1,0 +1,51 @@
+name: daily pipeline
+
+on:
+  schedule:
+    - cron: "30 22 * * 1-5"  # 22:30 UTC on weekdays, after the US market closes
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: pip install -r requirements.txt
+
+      - name: Run pipeline (ingest -> quality checks -> Spark features -> model)
+        run: python -m stock_pipeline.run all
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "## Data-quality report"
+            echo '```json'
+            cat data/reports/quality_*.json 2>/dev/null || echo "no report (pipeline failed before the quality stage)"
+            echo '```'
+            echo "## Next-week predictions"
+            if ls data/reports/predictions_*.csv >/dev/null 2>&1; then
+              python -c "import glob,pandas as pd; print(pd.read_csv(sorted(glob.glob('data/reports/predictions_*.csv'))[-1]).to_markdown(index=False))"
+            else
+              echo "no predictions"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pipeline-output-${{ github.run_id }}
+          path: |
+            data/reports/
+            data/quarantine/
+          if-no-files-found: ignore
+          retention-days: 30
